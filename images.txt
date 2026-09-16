@@ -1,1 +1,1 @@
-lmsysorg/sglang:latest-cu130-runtime
+lazymio/vllm-backport:latest-sm89
