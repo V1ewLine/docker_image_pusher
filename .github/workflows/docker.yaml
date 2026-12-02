@@ -1,10 +1,10 @@
+
 name: Docker
 
 on:
   workflow_dispatch:
   push:
     branches: [ main ]
-
 
 env:
   ALIYUN_REGISTRY: "${{ secrets.ALIYUN_REGISTRY }}"
@@ -13,145 +13,237 @@ env:
   ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
 
 jobs:
-
   build:
     name: Pull
     runs-on: ubuntu-latest
+
     steps:
-    - name: Before freeing up disk space
-      run: |
-        echo "Before freeing up disk space"
-        echo "=============================================================================="
-        df -hT
-        echo "=============================================================================="
+      # 清理 Runner 磁盘空间
+      - name: Free up disk space
+        shell: bash
+        run: |
+          echo "========== Before cleanup =========="
+          df -hT
 
-    # 增加可用磁盘空间
-    - name: Maximize build space
-      uses: easimon/maximize-build-space@master
-      with:
+          # 删除不需要的预装 SDK 和工具
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/.ghcup
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/swift
 
-        root-reserve-mb: 2048
-        swap-size-mb: 128
-        remove-dotnet: 'true'
-        remove-haskell: 'true'
-        # 如果空间还是不够用，可以把以下开启，清理出更多空间
-        # remove-android: 'true'
-        # remove-codeql: 'true'
-        build-mount-path: '/var/lib/docker/'
+          # 清理 Docker 镜像、容器、Volume 和缓存
+          sudo docker system prune -af --volumes
+          sudo docker builder prune -af
 
-    - name: Restart docker
-      run: sudo service docker restart
+          # 清理 APT 缓存
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
 
-    - name: Free up disk space complete
-      run: |
-        echo "Free up disk space complete"
-        echo "=============================================================================="
-        df -hT
-        echo "=============================================================================="
+          sync
 
-    - name: Checkout Code
-      uses: actions/checkout@v4
+          echo "========== After cleanup =========="
+          df -hT
 
-    - name: Docker Setup Buildx
-      uses: docker/setup-buildx-action@v3
+          echo "========== Docker storage =========="
+          docker info
+          docker system df
 
-    - name: Build and push image Aliyun
-      run: |
-        docker login -u $ALIYUN_REGISTRY_USER -p $ALIYUN_REGISTRY_PASSWORD $ALIYUN_REGISTRY
-        # 数据预处理,判断镜像是否重名
-        declare -A duplicate_images
-        declare -A temp_map
-        while IFS= read -r line || [ -n "$line" ]; do
-            # 忽略空行与注释
-            [[ -z "$line" ]] && continue
-            if echo "$line" | grep -q '^\s*#'; then
-                continue
+          # 检查 Docker 和 containerd 的磁盘空间
+          for path in /var/lib/docker /var/lib/containerd; do
+            if [[ -d "$path" ]]; then
+              df -h "$path"
             fi
-            
-            # 获取镜像的完整名称，例如kasmweb/nginx:1.25.3（命名空间/镜像名:版本号）
+          done
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Pull and push image Aliyun
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 登录阿里云镜像仓库
+          printf '%s' "$ALIYUN_REGISTRY_PASSWORD" | \
+            docker login \
+              --username "$ALIYUN_REGISTRY_USER" \
+              --password-stdin \
+              "$ALIYUN_REGISTRY"
+
+          # 数据预处理：判断镜像是否重名
+          declare -A duplicate_images
+          declare -A temp_map
+
+          while IFS= read -r line || [[ -n "$line" ]]; do
+
+            # 兼容 Windows CRLF 换行
+            line="${line%$'\r'}"
+
+            # 忽略空行与注释
+            [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+            [[ "$line" =~ ^[[:space:]]*# ]] && continue
+
+            # 获取镜像完整名称
             image=$(echo "$line" | awk '{print $NF}')
-            # 将@sha256:等字符删除
+
+            # 删除 digest，仅用于目标镜像名称分析
             image="${image%%@*}"
-            echo "image $image"
-            # 获取镜像名:版本号  例如nginx:1.25.3
+
+            echo "image: $image"
+
+            # 获取镜像名及版本号
             image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
-            echo "image_name_tag $image_name_tag"
-            # 获取命名空间 例如kasmweb,  这里有种特殊情况 docker.io/nginx，把docker.io当成命名空间，也OK
-            name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
+
+            echo "image_name_tag: $image_name_tag"
+
+            # 获取命名空间
+            name_space=$(echo "$image" | awk -F'/' '{
+              if (NF==3) print $2;
+              else if (NF==2) print $1;
+              else print ""
+            }')
+
             echo "name_space: $name_space"
-            # 这里不要是空值影响判断
+
             name_space="${name_space}_"
-            # 获取镜像名例如nginx
-            image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
+
+            # 获取镜像名，不包含 tag
+            image_name="${image_name_tag%%:*}"
+
             echo "image_name: $image_name"
-            
-            # 如果镜像存在于数组中，则添加temp_map
-            if [[ -n "${temp_map[$image_name]}" ]]; then
-                 # 如果temp_map已经存在镜像名，判断是不是同一命名空间
-                 if [[ "${temp_map[$image_name]}" != $name_space  ]]; then
-                    echo "duplicate image name: $image_name"
-                    duplicate_images[$image_name]="true"
-                 fi
+
+            # 判断不同命名空间下是否存在同名镜像
+            if [[ -n "${temp_map[$image_name]:-}" ]]; then
+              if [[ "${temp_map[$image_name]}" != "$name_space" ]]; then
+                echo "duplicate image name: $image_name"
+                duplicate_images[$image_name]="true"
+              fi
             else
-                # 存镜像的命名空间
-                temp_map[$image_name]=$name_space
-            fi       
-        done < images.txt
-        
-        
-        while IFS= read -r line || [ -n "$line" ]; do
+              temp_map[$image_name]="$name_space"
+            fi
+
+          done < images.txt
+
+          # 开始逐个搬运镜像
+          while IFS= read -r line || [[ -n "$line" ]]; do
+
+            line="${line%$'\r'}"
+
             # 忽略空行与注释
-            [[ -z "$line" ]] && continue
-            if echo "$line" | grep -q '^\s*#'; then
-                continue
-            fi
-        
+            [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+            [[ "$line" =~ ^[[:space:]]*# ]] && continue
+
+            echo "========================================"
+            echo "Processing image: $line"
+            echo "========================================"
+
+            # 显示拉取前的磁盘空间
+            echo "========== Before pull =========="
+            df -hT
+            docker system df
+
+            # 解析 docker pull 参数
+            read -r -a pull_args <<< "$line"
+
+            # 拉取镜像
             echo "docker pull $line"
-            docker pull $line
-            platform=$(echo "$line" | awk -F'--platform[ =]' '{if (NF>1) print $2}' | awk '{print $1}')
-            echo "platform is $platform"
-            # 如果存在架构信息 将架构信息拼到镜像名称前面
-            if [ -z "$platform" ]; then
-                platform_prefix=""
+            docker pull "${pull_args[@]}"
+
+            # 获取平台架构
+            platform=$(echo "$line" | \
+              awk -F'--platform[ =]' '{
+                if (NF>1) print $2
+              }' | awk '{print $1}')
+
+            echo "platform: $platform"
+
+            # 如果指定了架构，将架构拼接到镜像名称前
+            if [[ -z "$platform" ]]; then
+              platform_prefix=""
             else
-                platform_prefix="${platform//\//_}_"
+              platform_prefix="${platform//\//_}_"
             fi
-            echo "platform_prefix is $platform_prefix"
-            # 获取镜像的完整名称，例如kasmweb/nginx:1.25.3（命名空间/镜像名:版本号）
+
+            echo "platform_prefix: $platform_prefix"
+
+            # 获取源镜像完整名称
             image=$(echo "$line" | awk '{print $NF}')
 
-            # 获取 镜像名:版本号  例如nginx:1.25.3
-            image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
-            # 获取命名空间 例如kasmweb  这里有种特殊情况 docker.io/nginx，把docker.io当成命名空间，也OK
-            name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
-            # 获取镜像名例  例如nginx
-            image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
-        
+            # 获取镜像名称和版本号，不包含 digest
+            image_name_tag=$(echo "${image%%@*}" | \
+              awk -F'/' '{print $NF}')
+
+            # 获取命名空间
+            name_space=$(echo "$image" | awk -F'/' '{
+              if (NF==3) print $2;
+              else if (NF==2) print $1;
+              else print ""
+            }')
+
+            # 获取镜像名
+            image_name="${image_name_tag%%:*}"
+
             name_space_prefix=""
-            # 如果镜像名重名
-            if [[ -n "${duplicate_images[$image_name]}" ]]; then
-               #如果命名空间非空，将命名空间加到前缀
-               if [[ -n "${name_space}" ]]; then
-                  name_space_prefix="${name_space}_"
-               fi
+
+            # 同名镜像增加命名空间前缀
+            if [[ -n "${duplicate_images[$image_name]:-}" ]]; then
+              if [[ -n "$name_space" ]]; then
+                name_space_prefix="${name_space}_"
+              fi
             fi
-            
-            # 将@sha256:等字符删除
-            image_name_tag="${image_name_tag%%@*}"
+
+            # 构造目标镜像名称
             new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/$platform_prefix$name_space_prefix$image_name_tag"
+
+            echo "Source image: $image"
+            echo "Target image: $new_image"
+
+            # 添加目标镜像 Tag
             echo "docker tag $image $new_image"
-            docker tag $image $new_image
+            docker tag "$image" "$new_image"
+
+            # 上传镜像
             echo "docker push $new_image"
-            docker push $new_image
-            echo "开始清理磁盘空间"
-            echo "=============================================================================="
+            docker push "$new_image"
+
+            echo "========== Push completed =========="
             df -hT
-            echo "=============================================================================="
-            docker rmi $image
-            docker rmi $new_image
-            echo "磁盘空间清理完毕"
-            echo "=============================================================================="
+
+            # 删除源镜像和目标镜像
+            echo "========== Cleaning images =========="
+
+            docker rmi "$image" || true
+            docker rmi "$new_image" || true
+
+            # 彻底清理未使用的 Docker 数据
+            docker system prune -af
+            docker builder prune -af
+
+            # 将文件系统缓存同步到磁盘
+            sync
+
+            echo "========== Cleanup completed =========="
             df -hT
-            echo "=============================================================================="     
-            
-        done < images.txt
+            docker system df
+
+          done < images.txt
+
+      # 无论任务成功或失败，都执行最终清理
+      - name: Final cleanup
+        if: always()
+        shell: bash
+        run: |
+          echo "========== Final cleanup =========="
+
+          docker system prune -af --volumes || true
+          docker builder prune -af || true
+
+          sync
+
+          echo "========== Final disk usage =========="
+          df -hT
+          docker system df || true
+
+          docker logout "$ALIYUN_REGISTRY" || true
