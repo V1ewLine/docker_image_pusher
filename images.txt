@@ -1,1 +1,1 @@
-quay.io/ascend/sglang:main-cann9.2.0-a3
+lmsysorg/sglang:main-cann9.2.0-a3
